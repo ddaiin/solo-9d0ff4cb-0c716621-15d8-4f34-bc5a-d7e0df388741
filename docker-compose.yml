@@ -46,6 +46,7 @@ services:
       DNS_LISTEN_PORT: "5300"
       HTTP_PORT: "8080"
       UPSTREAM_TIMEOUT: "2"
+      NAT64_PREFIX: "64:ff9b::/96"
       DEFAULT_UPSTREAM: upstream-a:5353
       RULES_FILE: /app/config/initial-rules.json
     ports:

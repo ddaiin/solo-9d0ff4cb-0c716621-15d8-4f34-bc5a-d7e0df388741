@@ -7,7 +7,14 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from dnslib import QTYPE
 
-from .models import CacheEntryView, Rule, RuleSet, StatsView, normalize_suffix
+from .models import (
+    CacheEntryView,
+    Nat64Prefix,
+    Rule,
+    RuleSet,
+    StatsView,
+    normalize_suffix,
+)
 from .rules import RuleStore
 from .service import DNSForwarder
 
@@ -22,13 +29,17 @@ RCODE_NAMES = {
 def create_app(rules: RuleStore, forwarder: DNSForwarder) -> FastAPI:
     app = FastAPI(
         title="DNS Forwarder Control API",
-        version="1.0.0",
+        version="1.1.0",
         description=(
-            "Manage UDP DNS forwarding rules. Rules use longest-DNS-suffix "
-            "matching; names without a suffix match use the default upstream. "
-            "Changes take effect immediately: cache entries for names whose "
-            "upstream changed are evicted and in-flight queries are "
-            "redispatched, without waiting for upstream answers."
+            "Manage UDP DNS forwarding rules and the NAT64 synthesis prefix. "
+            "Rules use longest-DNS-suffix matching; names without a suffix "
+            "match use the default upstream. Changes take effect immediately: "
+            "cache entries for names whose upstream changed are evicted and "
+            "in-flight queries are redispatched, without waiting for upstream "
+            "answers. AAAA queries for IPv4-only names are synthesized from "
+            "same-name A records using the configured NAT64 /96 prefix; "
+            "prefix updates apply at once to cache hits and in-flight "
+            "synthesis."
         ),
     )
 
@@ -82,6 +93,28 @@ def create_app(rules: RuleStore, forwarder: DNSForwarder) -> FastAPI:
             effect = fwd.apply_diff(diff)
         return {"status": "ok", **effect}
 
+    @app.get("/nat64", response_model=Nat64Prefix, tags=["nat64"],
+             summary="Read the NAT64 synthesis prefix")
+    async def get_nat64(request: Request) -> Nat64Prefix:
+        _, fwd = _state(request)
+        return Nat64Prefix(prefix=fwd.nat64_prefix)
+
+    @app.put("/nat64", response_model=dict, tags=["nat64"],
+             summary="Replace the NAT64 /96 synthesis prefix",
+             responses={422: {"description": "not an IPv6 /96 prefix"}})
+    async def put_nat64(body: Nat64Prefix, request: Request) -> dict[str, Any]:
+        """Swap the prefix used to synthesize AAAA from A records.
+
+        Takes effect immediately: cached synthesis entries keep their IPv4
+        ingredients and are served with the new prefix, in-flight queries
+        synthesize with the new prefix, and verbatim cached upstream replies
+        (native AAAA, NXDOMAIN, A) are reused untouched with their TTLs
+        ticking down as before.
+        """
+        _, fwd = _state(request)
+        prefix = fwd.set_nat64_prefix(body.prefix)
+        return {"status": "ok", "prefix": prefix}
+
     @app.get("/cache", response_model=list[CacheEntryView], tags=["cache"],
              summary="List live cache entries with remaining TTL")
     async def list_cache(request: Request) -> list[CacheEntryView]:
@@ -92,9 +125,11 @@ def create_app(rules: RuleStore, forwarder: DNSForwarder) -> FastAPI:
                 qname=e.qname,
                 qtype=QTYPE[e.qtype],
                 upstream=e.upstream,
+                kind=e.kind,
                 rcode=RCODE_NAMES.get(e.rcode, str(e.rcode)),
                 ttl_remaining=round(max(0.0, e.expires_at - now), 3),
                 expires_at=round(e.expires_at, 3),
+                addresses=list(e.addresses),
             )
             for e in fwd.cache.entries()
         ]
@@ -115,6 +150,7 @@ def create_app(rules: RuleStore, forwarder: DNSForwarder) -> FastAPI:
                 "id": q.id,
                 "qname": q.qname,
                 "qtype": QTYPE[q.qtype],
+                "phase": q.phase,
                 "upstream": q.upstream,
                 "rule_version": q.rule_version,
                 "attempts": q.attempts,
@@ -138,8 +174,14 @@ def create_app(rules: RuleStore, forwarder: DNSForwarder) -> FastAPI:
             stale_replies_discarded=s.stale_replies_discarded,
             servfail_responses=s.servfail_responses,
             upstream_timeouts=s.upstream_timeouts,
+            synth_answers=s.synth_answers,
+            supplement_a_queries=s.supplement_a_queries,
+            supplement_failures=s.supplement_failures,
+            nodata_passthrough=s.nodata_passthrough,
+            prefix_updates=s.prefix_updates,
             in_flight=len(fwd.inflight),
             cache_entries=len(fwd.cache),
+            nat64_prefix=fwd.nat64_prefix,
             upstreams=dict(store.matcher().suffix_upstreams)
                        | {"(default)": store.matcher().default_upstream},
         )

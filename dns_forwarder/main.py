@@ -38,19 +38,21 @@ async def amain() -> None:
     http_host = os.environ.get("HTTP_HOST", "0.0.0.0")
     http_port = int(os.environ.get("HTTP_PORT", "8080"))
     upstream_timeout = float(os.environ.get("UPSTREAM_TIMEOUT", "2.0"))
+    nat64_prefix = os.environ.get("NAT64_PREFIX", "64:ff9b::/96")
 
     initial = _load_initial_rules()
     rules = RuleStore(default_upstream=initial.default_upstream)
     rules.replace(initial)
-    forwarder = DNSForwarder(rules, upstream_timeout=upstream_timeout)
+    forwarder = DNSForwarder(rules, upstream_timeout=upstream_timeout,
+                             nat64_prefix=nat64_prefix)
 
     loop = asyncio.get_running_loop()
     transport, _ = await loop.create_datagram_endpoint(
         lambda: forwarder,
         local_addr=(listen_host, listen_port),
     )
-    log.info("DNS forwarder listening on %s:%d/udp, default upstream %s",
-             listen_host, listen_port, rules.default_upstream)
+    log.info("DNS forwarder listening on %s:%d/udp, default upstream %s, NAT64 prefix %s",
+             listen_host, listen_port, rules.default_upstream, forwarder.nat64_prefix)
 
     app = create_app(rules, forwarder)
     config = uvicorn.Config(

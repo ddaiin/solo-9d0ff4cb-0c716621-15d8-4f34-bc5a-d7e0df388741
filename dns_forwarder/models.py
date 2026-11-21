@@ -1,6 +1,8 @@
 """Pydantic models for the rule-management HTTP API."""
 from __future__ import annotations
 
+import ipaddress
+
 from pydantic import BaseModel, Field, field_validator
 
 DEFAULT_PORT = 53
@@ -107,13 +109,41 @@ class RuleSet(BaseModel):
         return v
 
 
+class Nat64Prefix(BaseModel):
+    """NAT64 /96 prefix used to synthesize AAAA answers from A records."""
+
+    prefix: str = Field(
+        ...,
+        description="IPv6 /96 prefix, e.g. '64:ff9b::/96'. IPv4 addresses are "
+                    "mapped into the low 32 bits when synthesizing AAAA.",
+        examples=["64:ff9b::/96"],
+    )
+
+    @field_validator("prefix")
+    @classmethod
+    def _check_prefix(cls, v: str) -> str:
+        try:
+            net = ipaddress.IPv6Network(v.strip(), strict=False)
+        except (ValueError, ipaddress.AddressValueError) as exc:
+            raise ValueError(f"invalid IPv6 prefix: {v!r}") from exc
+        if net.prefixlen != 96:
+            raise ValueError(f"NAT64 prefix must be a /96, got /{net.prefixlen}")
+        return str(net)
+
+
 class CacheEntryView(BaseModel):
     qname: str
     qtype: str
     upstream: str
+    kind: str
     rcode: str
     ttl_remaining: float
     expires_at: float
+    addresses: list[str] = Field(
+        default_factory=list,
+        description="KIND=synth only: IPv4 ingredients; the current NAT64 "
+                    "prefix is applied when the answer is served.",
+    )
 
 
 class StatsView(BaseModel):
@@ -125,6 +155,12 @@ class StatsView(BaseModel):
     stale_replies_discarded: int
     servfail_responses: int
     upstream_timeouts: int = 0
+    synth_answers: int = 0
+    supplement_a_queries: int = 0
+    supplement_failures: int = 0
+    nodata_passthrough: int = 0
+    prefix_updates: int = 0
     in_flight: int
     cache_entries: int
+    nat64_prefix: str
     upstreams: dict[str, str]

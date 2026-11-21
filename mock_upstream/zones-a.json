@@ -16,6 +16,46 @@
       "ttl": 60,
       "addresses": ["10.10.0.99"]
     },
+    "dual.lab.example.com": {
+      "kind": "A",
+      "ttl": 30,
+      "addresses": ["10.10.0.21"],
+      "aaaa_addresses": ["2001:db8:10::21"]
+    },
+    "empty.lab.example.com": {
+      "kind": "A",
+      "ttl": 30,
+      "addresses": [],
+      "aaaa_addresses": [],
+      "zone": "lab.example.com",
+      "soa_ttl": 60,
+      "minimum": 20,
+      "include_soa": true
+    },
+    "tinyttl.lab.example.com": {
+      "kind": "A",
+      "ttl": 30,
+      "addresses": ["10.10.0.88"],
+      "zone": "lab.example.com",
+      "soa_ttl": 1,
+      "minimum": 1,
+      "include_soa": true
+    },
+    "reroute.lab.example.com": {
+      "kind": "A",
+      "ttl": 30,
+      "addresses": ["10.10.0.66"]
+    },
+    "inflight6.lab.example.com": {
+      "kind": "A",
+      "ttl": 30,
+      "addresses": ["10.10.0.55"]
+    },
+    "slowa.lab.example.com": {
+      "kind": "A",
+      "ttl": 30,
+      "addresses": ["10.10.0.44"]
+    },
     "gone.lab.example.com": {
       "kind": "NXDOMAIN",
       "zone": "lab.example.com",

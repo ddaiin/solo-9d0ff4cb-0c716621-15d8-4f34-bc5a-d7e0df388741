@@ -6,13 +6,15 @@ be pointed at either and rule changes can move names between them.
 
 Capabilities needed by the test scenarios:
 
-* per-name A records with explicit TTLs;
+* per-name A and AAAA records with explicit TTLs; a name that has records of
+  the "other" type answers NODATA (empty NOERROR + SOA, RFC 2308), which is
+  what triggers the forwarder's NAT64 synthesis;
 * NXDOMAIN replies carrying an SOA (RFC 2308 negative caching), optionally
   also NXDOMAIN *without* SOA to prove the forwarder does not cache those;
-* per-name and global reply delays, implemented as scheduled ``sendto`` calls
-  so a reply is still emitted after the forwarder has moved on (the forwarder
-  must then drop it);
-* query/reply counters over HTTP for assertions.
+* per-name (optionally per-qtype, "name.|A") and global reply delays,
+  implemented as scheduled ``sendto`` calls so a reply is still emitted after
+  the forwarder has moved on (the forwarder must then drop it);
+* query/reply counters over HTTP for assertions, split by qtype.
 """
 from __future__ import annotations
 
@@ -25,17 +27,18 @@ from dataclasses import dataclass, field
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from dnslib import A, DNSHeader, DNSRecord, QTYPE, RCODE, RR, SOA
+from dnslib import A, AAAA, DNSHeader, DNSRecord, QTYPE, RCODE, RR, SOA
 
 log = logging.getLogger("mock_upstream")
 
 
 @dataclass
 class RecordSpec:
-    kind: str = "A"                     # "A" or "NXDOMAIN"
+    kind: str = "A"                     # "A" (name exists) or "NXDOMAIN"
     ttl: int = 30
-    addresses: list[str] = field(default_factory=list)
-    # NXDOMAIN-only knobs
+    addresses: list[str] = field(default_factory=list)        # A records
+    aaaa_addresses: list[str] = field(default_factory=list)   # AAAA records
+    # NXDOMAIN / NODATA authority knobs
     zone: str | None = None
     soa_ttl: int = 60
     minimum: int = 30
@@ -57,6 +60,13 @@ def _fqdn(name: str) -> str:
     return name if name.endswith(".") else name + "."
 
 
+def _delay_key(raw: str) -> str:
+    """Normalize a delay key: 'name.', optionally with a '|QTYPE' suffix."""
+    name, _, qtype = raw.strip().partition("|")
+    key = _fqdn(name)
+    return f"{key}|{qtype.strip().upper()}" if qtype.strip() else key
+
+
 class MockUpstream:
     def __init__(self, upstream_id: str) -> None:
         self.upstream_id = upstream_id
@@ -66,6 +76,7 @@ class MockUpstream:
         self.queries_received = 0
         self.replies_sent = 0
         self.by_name: dict[str, int] = {}
+        self.by_name_qtype: dict[str, int] = {}
         self.transport: asyncio.DatagramTransport | None = None
         self._pending: set[asyncio.Task] = set()
 
@@ -81,8 +92,12 @@ class MockUpstream:
             log.warning("unparseable query from %s", addr)
             return
         qname = str(request.q.qname).lower()
+        qtype = getattr(request.q.qtype, "qtype", request.q.qtype)
+        qtype_name = QTYPE.get(qtype, str(qtype))
         self.by_name[qname] = self.by_name.get(qname, 0) + 1
-        delay = self.delays.get(qname, self.default_delay)
+        qt_key = f"{qname}|{qtype_name}"
+        self.by_name_qtype[qt_key] = self.by_name_qtype.get(qt_key, 0) + 1
+        delay = self.delays.get(qt_key, self.delays.get(qname, self.default_delay))
         task = asyncio.ensure_future(self._delayed_reply(request, qname, addr, delay))
         self._pending.add(task)
         task.add_done_callback(self._pending.discard)
@@ -111,24 +126,34 @@ class MockUpstream:
     def build_reply(self, request: DNSRecord, qname: str) -> DNSRecord:
         header = DNSHeader(id=request.header.id, qr=1, aa=1, ra=1)
         reply = DNSRecord(header=header, q=request.q)
+        qtype = getattr(request.q.qtype, "qtype", request.q.qtype)
         spec = self._match(qname)
         if spec is None or spec.kind == "NXDOMAIN":
             reply.header.rcode = RCODE.NXDOMAIN
             if spec is not None and spec.include_soa:
-                zone = spec.zone or qname
-                soa = SOA(
-                    mname=spec.mname,
-                    rname=spec.rname,
-                    times=(spec.serial, 7200, 3600, 1209600, spec.minimum),
-                )
-                reply.add_auth(RR(zone, QTYPE.SOA, rdata=soa, ttl=spec.soa_ttl))
+                self._add_soa(reply, spec.zone or qname, spec)
             return reply
 
-        for address in spec.addresses:
-            reply.add_answer(
-                RR(qname, QTYPE.A, rdata=A(address), ttl=spec.ttl)
-            )
+        # The name exists: answer from the records of the asked qtype.
+        if qtype == QTYPE.A:
+            for address in spec.addresses:
+                reply.add_answer(RR(qname, QTYPE.A, rdata=A(address), ttl=spec.ttl))
+        elif qtype == QTYPE.AAAA:
+            for address in spec.aaaa_addresses:
+                reply.add_answer(RR(qname, QTYPE.AAAA, rdata=AAAA(address), ttl=spec.ttl))
+        if not reply.rr and spec.include_soa:
+            # NODATA: empty NOERROR with SOA authority (RFC 2308).
+            self._add_soa(reply, spec.zone or qname, spec)
         return reply
+
+    @staticmethod
+    def _add_soa(reply: DNSRecord, zone: str, spec: RecordSpec) -> None:
+        soa = SOA(
+            mname=spec.mname,
+            rname=spec.rname,
+            times=(spec.serial, 7200, 3600, 1209600, spec.minimum),
+        )
+        reply.add_auth(RR(zone, QTYPE.SOA, rdata=soa, ttl=spec.soa_ttl))
 
     def _match(self, qname: str) -> RecordSpec | None:
         if qname in self.records:
@@ -154,6 +179,7 @@ class MockUpstream:
             "queries_received": self.queries_received,
             "replies_sent": self.replies_sent,
             "by_name": dict(self.by_name),
+            "by_name_qtype": dict(self.by_name_qtype),
             "pending_delayed": len(self._pending),
         }
 
@@ -187,8 +213,7 @@ def create_control_app(upstream: MockUpstream) -> FastAPI:
         if "default" in body:
             upstream.default_delay = float(body["default"])
         for name, seconds in (body.get("qnames") or {}).items():
-            normalized = name.lower().rstrip(".") + "."
-            upstream.delays[normalized] = float(seconds)
+            upstream.delays[_delay_key(name)] = float(seconds)
         return {"status": "ok", "default_delay": upstream.default_delay,
                 "delays": upstream.delays}
 
@@ -201,6 +226,7 @@ def create_control_app(upstream: MockUpstream) -> FastAPI:
         upstream.queries_received = 0
         upstream.replies_sent = 0
         upstream.by_name.clear()
+        upstream.by_name_qtype.clear()
         return {"status": "ok"}
 
     @app.get("/records")
@@ -210,6 +236,7 @@ def create_control_app(upstream: MockUpstream) -> FastAPI:
                 "kind": spec.kind,
                 "ttl": spec.ttl,
                 "addresses": spec.addresses,
+                "aaaa_addresses": spec.aaaa_addresses,
                 "include_soa": spec.include_soa,
                 "minimum": spec.minimum,
                 "soa_ttl": spec.soa_ttl,

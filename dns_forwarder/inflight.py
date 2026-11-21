@@ -12,6 +12,10 @@ import asyncio
 import itertools
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .cache import CacheEntry
 
 
 @dataclass
@@ -25,6 +29,12 @@ class InflightQuery:
     rule_version: int = 0
     upstream: str = ""
     attempts: int = 0
+    # "query" while asking for the original qtype, "supplement-a" while the
+    # NAT64 flow re-asks the same name for A records.
+    phase: str = "query"
+    # AAAA synthesis only: the cached empty-NOERROR (NODATA) reply that
+    # authorizes synthesizing AAAA from a supplementary A answer.
+    basis: "CacheEntry | None" = field(default=None, repr=False)
     attempt_task: asyncio.Task | None = field(default=None, repr=False)
     loop_task: asyncio.Task | None = field(default=None, repr=False)
 

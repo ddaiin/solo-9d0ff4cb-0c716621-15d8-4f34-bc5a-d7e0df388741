@@ -9,6 +9,7 @@ HTTP rule API. Run with the project venv:
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import signal
@@ -46,9 +47,9 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 
 
 # -------------------------------------------------------------------- helpers
-def dns_query(qname: str, server: str = "127.0.0.1", port: int = DNS_PORT,
-              timeout: float = 4.0) -> DNSRecord:
-    query = DNSRecord.question(qname, qtype="A")
+def dns_query(qname: str, qtype: str = "A", server: str = "127.0.0.1",
+              port: int = DNS_PORT, timeout: float = 4.0) -> DNSRecord:
+    query = DNSRecord.question(qname, qtype=qtype)
     packet = query.pack()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
@@ -129,6 +130,48 @@ def answer_addresses(reply: DNSRecord) -> list[str]:
             if getattr(rr.rtype, "qtype", rr.rtype) == QTYPE.A]
 
 
+def aaaa_addresses(reply: DNSRecord) -> list[str]:
+    return [str(rr.rdata) for rr in reply.rr
+            if getattr(rr.rtype, "qtype", rr.rtype) == QTYPE.AAAA]
+
+
+def aaaa_answer_ttl(reply: DNSRecord) -> int:
+    ttls = [int(rr.ttl) for rr in reply.rr
+            if getattr(rr.rtype, "qtype", rr.rtype) == QTYPE.AAAA]
+    return min(ttls) if ttls else -1
+
+
+def synth_addr(prefix: str, ipv4: str) -> str:
+    """Expected synthesized AAAA: NAT64 /96 prefix with the IPv4 in low bits."""
+    base = int(ipaddress.IPv6Network(prefix).network_address)
+    return str(ipaddress.IPv6Address(base | int(ipaddress.IPv4Address(ipv4))))
+
+
+def nat64_get() -> dict:
+    _, body = http("GET", f"http://127.0.0.1:{HTTP_PORT}/nat64")
+    return body
+
+
+def nat64_put(prefix: str) -> tuple[int, dict]:
+    return http("PUT", f"http://127.0.0.1:{HTTP_PORT}/nat64", {"prefix": prefix})
+
+
+def qtype_counters(port: int) -> dict:
+    return upstream_counters(port).get("by_name_qtype", {})
+
+
+def wait_inflight(qname: str, phase: str | None = None,
+                  timeout: float = 3.0) -> dict | None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        _, inflight = http("GET", f"http://127.0.0.1:{HTTP_PORT}/inflight")
+        for q in inflight:
+            if q["qname"] == qname and (phase is None or q["phase"] == phase):
+                return q
+        time.sleep(0.05)
+    return None
+
+
 def min_answer_ttl(reply: DNSRecord) -> int:
     ttls = [int(rr.ttl) for rr in reply.rr
             if getattr(rr.rtype, "qtype", rr.rtype) == QTYPE.A]
@@ -168,6 +211,7 @@ def start_processes() -> list[subprocess.Popen]:
                        "DNS_LISTEN_PORT": str(DNS_PORT),
                        "HTTP_PORT": str(HTTP_PORT),
                        "UPSTREAM_TIMEOUT": str(UPSTREAM_TIMEOUT),
+                       "NAT64_PREFIX": "64:ff9b::/96",
                        "DEFAULT_UPSTREAM": f"127.0.0.1:{A_DNS}",
                        "RULES_FILE": str(ROOT / "config/initial-rules-local.json")},
         stdout=open("/tmp/forwarder.log", "w"),
@@ -502,6 +546,303 @@ def test_interleaved_updates_and_queries() -> None:
           and upstream_counters(B_HTTP)["queries_received"] > 0)
 
 
+def test_aaaa_and_synthesis() -> None:
+    print("\n[T8] AAAA: native passthrough, NXDOMAIN direct, NAT64 synthesis")
+    DEFAULT_PREFIX = "64:ff9b::/96"
+    rules_replace(f"127.0.0.1:{A_DNS}", [
+        {"suffix": "lab.example.com", "upstream": f"127.0.0.1:{A_DNS}"},
+    ])
+    http("POST", f"http://127.0.0.1:{HTTP_PORT}/cache/flush")
+    http("POST", f"http://127.0.0.1:{A_HTTP}/counters/reset")
+    http("POST", f"http://127.0.0.1:{B_HTTP}/counters/reset")
+    nat64_put(DEFAULT_PREFIX)
+
+    # Native AAAA is returned directly, no supplementary A query is issued.
+    reply = dns_query("dual.lab.example.com.", qtype="AAAA")
+    check("native AAAA answered NOERROR", reply.header.rcode == RCODE.NOERROR,
+          f"rcode={reply.header.rcode}")
+    check("native AAAA returned verbatim (not synthesized)",
+          aaaa_addresses(reply) == ["2001:db8:10::21"], str(aaaa_addresses(reply)))
+    counters = qtype_counters(A_HTTP)
+    check("upstream saw exactly one AAAA query for dual",
+          counters.get("dual.lab.example.com.|AAAA") == 1, json.dumps(counters))
+    check("no supplementary A query for native AAAA",
+          "dual.lab.example.com.|A" not in counters, json.dumps(counters))
+
+    # NXDOMAIN is returned directly, again without a supplementary A query.
+    reply = dns_query("gone.lab.example.com.", qtype="AAAA")
+    check("AAAA NXDOMAIN returned directly",
+          reply.header.rcode == RCODE.NXDOMAIN, f"rcode={reply.header.rcode}")
+    check("NXDOMAIN authority carries SOA",
+          any(getattr(rr.rtype, "rtype", rr.rtype) == QTYPE.SOA for rr in reply.auth))
+    counters = qtype_counters(A_HTTP)
+    check("no supplementary A query after NXDOMAIN",
+          "gone.lab.example.com.|A" not in counters, json.dumps(counters))
+
+    # A-only name: AAAA NODATA + SOA triggers synthesis from the A record.
+    reply = dns_query("host1.lab.example.com.", qtype="AAAA")
+    check("synthesized AAAA answered NOERROR", reply.header.rcode == RCODE.NOERROR)
+    check("AAAA synthesized inside the NAT64 /96 prefix",
+          aaaa_addresses(reply) == [synth_addr(DEFAULT_PREFIX, "10.10.0.11")],
+          str(aaaa_addresses(reply)))
+    counters = qtype_counters(A_HTTP)
+    check("supplementary A query reached the upstream",
+          counters.get("host1.lab.example.com.|A") == 1, json.dumps(counters))
+
+    # TTL is the shorter remaining validity: host2 A TTL=45, negative TTL=30.
+    reply = dns_query("host2.lab.example.com.", qtype="AAAA")
+    ttl = aaaa_answer_ttl(reply)
+    check("synthesized TTL is min(A ttl, negative ttl)",
+          28 <= ttl <= 30, f"ttl={ttl}")
+
+    # The synthesized answer is cached: a second query hits the cache.
+    before = qtype_counters(A_HTTP).copy()
+    time.sleep(1.1)
+    reply2 = dns_query("host1.lab.example.com.", qtype="AAAA")
+    after = qtype_counters(A_HTTP)
+    check("synthesized answer served from cache",
+          before.get("host1.lab.example.com.|AAAA") == after.get("host1.lab.example.com.|AAAA")
+          and before.get("host1.lab.example.com.|A") == after.get("host1.lab.example.com.|A"),
+          f"before={before} after={after}")
+    check("cached synthesized TTL counts down",
+          0 <= aaaa_answer_ttl(reply2) < 30, f"ttl={aaaa_answer_ttl(reply2)}")
+    check("synthesis counter incremented", stats()["synth_answers"] >= 3,
+          str(stats()["synth_answers"]))
+
+    # Non-A/AAAA qtypes are still refused explicitly.
+    reply = dns_query("host1.lab.example.com.", qtype="TXT")
+    check("TXT query refused", reply.header.rcode == RCODE.REFUSED,
+          f"rcode={reply.header.rcode}")
+
+
+def test_supplement_edge_cases() -> None:
+    print("\n[T9] supplementary A: empty NOERROR, failure, expired basis")
+    rules_replace(f"127.0.0.1:{A_DNS}", [
+        {"suffix": "lab.example.com", "upstream": f"127.0.0.1:{A_DNS}"},
+    ])
+    http("POST", f"http://127.0.0.1:{HTTP_PORT}/cache/flush")
+    http("POST", f"http://127.0.0.1:{A_HTTP}/counters/reset")
+
+    # Supplementary A returns empty NOERROR -> the still-valid original
+    # AAAA NODATA is returned to the client.
+    reply = dns_query("empty.lab.example.com.", qtype="AAAA")
+    check("empty-NOERROR supplement returns original NODATA (NOERROR)",
+          reply.header.rcode == RCODE.NOERROR, f"rcode={reply.header.rcode}")
+    check("NODATA has no answers", len(reply.rr) == 0, f"answers={len(reply.rr)}")
+    soa_ttl = next((int(rr.ttl) for rr in reply.auth
+                    if getattr(rr.rtype, "rtype", rr.rtype) == QTYPE.SOA), -1)
+    check("NODATA carries its SOA (record TTL 60, ticking)",
+          55 <= soa_ttl <= 60, f"soa_ttl={soa_ttl}")
+    _, cache = http("GET", f"http://127.0.0.1:{HTTP_PORT}/cache")
+    nodata_entry = next((e for e in cache
+                         if e["qname"] == "empty.lab.example.com."
+                         and e["kind"] == "nodata"), None)
+    check("NODATA cached with negative TTL min(SOA ttl, MINIMUM)=20",
+          nodata_entry is not None
+          and 18 <= nodata_entry["ttl_remaining"] <= 20,
+          json.dumps(nodata_entry))
+    counters = qtype_counters(A_HTTP)
+    check("empty name caused one AAAA + one supplementary A upstream query",
+          counters.get("empty.lab.example.com.|AAAA") == 1
+          and counters.get("empty.lab.example.com.|A") == 1, json.dumps(counters))
+
+    # The NODATA itself is cached: a second AAAA query only re-runs the
+    # supplementary A query against the upstream.
+    reply = dns_query("empty.lab.example.com.", qtype="AAAA")
+    check("cached NODATA still returned after supplementary re-check",
+          reply.header.rcode == RCODE.NOERROR and len(reply.rr) == 0)
+    counters = qtype_counters(A_HTTP)
+    check("second AAAA query did not re-ask upstream AAAA",
+          counters.get("empty.lab.example.com.|AAAA") == 1, json.dumps(counters))
+    check("second AAAA query re-ran the supplementary A",
+          counters.get("empty.lab.example.com.|A") == 2, json.dumps(counters))
+    check("nodata passthrough counter incremented",
+          stats()["nodata_passthrough"] >= 2, str(stats()["nodata_passthrough"]))
+
+    # Supplementary A query fails (upstream silent) -> SERVFAIL.
+    set_delay(A_HTTP, {"slowa.lab.example.com.|A": UPSTREAM_TIMEOUT + 1.5})
+    start = time.monotonic()
+    reply = dns_query("slowa.lab.example.com.", qtype="AAAA",
+                      timeout=UPSTREAM_TIMEOUT + 3)
+    elapsed = time.monotonic() - start
+    check("failed supplementary A yields SERVFAIL",
+          reply.header.rcode == RCODE.SERVFAIL, f"rcode={reply.header.rcode}")
+    check("SERVFAIL after about one upstream timeout",
+          UPSTREAM_TIMEOUT - 0.2 <= elapsed <= UPSTREAM_TIMEOUT + 1.0,
+          f"elapsed={elapsed:.2f}s")
+    check("supplement failure counter incremented",
+          stats()["supplement_failures"] >= 1, str(stats()["supplement_failures"]))
+
+    # The empty AAAA answer expires while the supplementary A query is still
+    # outstanding (negative TTL 1s, A reply delayed 1.3s) -> SERVFAIL.
+    set_delay(A_HTTP, {"tinyttl.lab.example.com.|A": 1.3})
+    reply = dns_query("tinyttl.lab.example.com.", qtype="AAAA", timeout=5)
+    check("expired NODATA basis yields SERVFAIL",
+          reply.header.rcode == RCODE.SERVFAIL, f"rcode={reply.header.rcode}")
+
+    # The late A answer was cached; a fresh AAAA query re-asks AAAA upstream
+    # and synthesizes from the cached A record (A-cache fast path).
+    reply = dns_query("tinyttl.lab.example.com.", qtype="AAAA", timeout=5)
+    check("follow-up AAAA synthesizes from the cached A record",
+          aaaa_addresses(reply) == [synth_addr("64:ff9b::/96", "10.10.0.88")],
+          f"rcode={reply.header.rcode} answers={aaaa_addresses(reply)}")
+
+
+def test_nat64_prefix_update() -> None:
+    print("\n[T10] NAT64 prefix update: cache hits and in-flight use new prefix")
+    P1, P2, P3 = "64:ff9b::/96", "2001:db8:64::/96", "2001:db8:99::/96"
+    rules_replace(f"127.0.0.1:{A_DNS}", [
+        {"suffix": "lab.example.com", "upstream": f"127.0.0.1:{A_DNS}"},
+    ])
+    http("POST", f"http://127.0.0.1:{HTTP_PORT}/cache/flush")
+    http("POST", f"http://127.0.0.1:{A_HTTP}/counters/reset")
+    nat64_put(P1)
+
+    body = nat64_get()
+    check("GET /nat64 reports the configured prefix",
+          body.get("prefix") == P1, json.dumps(body))
+
+    # Populate the cache: one synthesized entry, one native AAAA entry.
+    reply1 = dns_query("host2.lab.example.com.", qtype="AAAA")
+    check("synthesized with the initial prefix",
+          aaaa_addresses(reply1) == [synth_addr(P1, "10.10.0.12")],
+          str(aaaa_addresses(reply1)))
+    ttl1 = aaaa_answer_ttl(reply1)
+    replyd = dns_query("dual.lab.example.com.", qtype="AAAA")
+    ttld = aaaa_answer_ttl(replyd)
+    time.sleep(1.0)
+
+    # Switch the prefix via the API; invalid values are rejected.
+    code, body = nat64_put(P2)
+    check("PUT /nat64 -> 200 and reports the new prefix",
+          code == 200 and body.get("prefix") == P2, f"code={code} {body}")
+    code, _ = http("PUT", f"http://127.0.0.1:{HTTP_PORT}/nat64",
+                   {"prefix": "10.0.0.0/96"}, expect_error=True)
+    check("IPv4 prefix rejected", code == 422, f"code={code}")
+    code, _ = http("PUT", f"http://127.0.0.1:{HTTP_PORT}/nat64",
+                   {"prefix": "2001:db8::/64"}, expect_error=True)
+    check("non-/96 prefix rejected", code == 422, f"code={code}")
+    check("nat64 prefix visible in stats", stats()["nat64_prefix"] == P2)
+
+    # Cache hits of synthesized answers use the NEW prefix, TTL keeps ticking.
+    counters_before = qtype_counters(A_HTTP).copy()
+    reply2 = dns_query("host2.lab.example.com.", qtype="AAAA")
+    check("cached synthesis served with the new prefix",
+          aaaa_addresses(reply2) == [synth_addr(P2, "10.10.0.12")],
+          str(aaaa_addresses(reply2)))
+    check("synthesized cache hit keeps counting down",
+          0 <= aaaa_answer_ttl(reply2) < ttl1,
+          f"{aaaa_answer_ttl(reply2)} vs {ttl1}")
+    counters_after = qtype_counters(A_HTTP)
+    check("prefix change did not flush the synthesis cache (no upstream re-query)",
+          counters_before.get("host2.lab.example.com.|AAAA")
+          == counters_after.get("host2.lab.example.com.|AAAA")
+          and counters_before.get("host2.lab.example.com.|A")
+          == counters_after.get("host2.lab.example.com.|A"),
+          f"before={counters_before} after={counters_after}")
+
+    # Still-valid native upstream replies are reused verbatim.
+    replyd2 = dns_query("dual.lab.example.com.", qtype="AAAA")
+    check("native AAAA cache hit unaffected by prefix change",
+          aaaa_addresses(replyd2) == ["2001:db8:10::21"], str(aaaa_addresses(replyd2)))
+    check("native AAAA TTL keeps counting down",
+          0 <= aaaa_answer_ttl(replyd2) < ttld,
+          f"{aaaa_answer_ttl(replyd2)} vs {ttld}")
+
+    # An in-flight query that synthesizes after the update uses the new prefix.
+    nat64_put(P1)
+    set_delay(A_HTTP, {"inflight6.lab.example.com.|A": 0.9})
+
+    import threading
+    result: dict = {}
+
+    def issue() -> None:
+        result["reply"] = dns_query("inflight6.lab.example.com.", qtype="AAAA",
+                                    timeout=5)
+
+    worker = threading.Thread(target=issue)
+    worker.start()
+    inflight = wait_inflight("inflight6.lab.example.com.", phase="supplement-a")
+    check("in-flight query parked in the supplementary A phase",
+          inflight is not None, json.dumps(inflight))
+    nat64_put(P3)
+    worker.join(timeout=5)
+    check("in-flight synthesis completed", "reply" in result)
+    if "reply" in result:
+        check("in-flight synthesis used the prefix active at serve time",
+              aaaa_addresses(result["reply"]) == [synth_addr(P3, "10.10.0.55")],
+              str(aaaa_addresses(result["reply"])))
+    check("prefix update counter incremented", stats()["prefix_updates"] >= 3,
+          str(stats()["prefix_updates"]))
+    nat64_put(P1)
+
+
+def test_supplement_reroute() -> None:
+    print("\n[T11] rule change during supplementary A -> AAAA re-queried upstream")
+    DEFAULT_PREFIX = "64:ff9b::/96"
+    nat64_put(DEFAULT_PREFIX)
+    rules_replace(f"127.0.0.1:{A_DNS}", [
+        {"suffix": "lab.example.com", "upstream": f"127.0.0.1:{A_DNS}"},
+    ])
+    http("POST", f"http://127.0.0.1:{HTTP_PORT}/cache/flush")
+    http("POST", f"http://127.0.0.1:{A_HTTP}/counters/reset")
+    http("POST", f"http://127.0.0.1:{B_HTTP}/counters/reset")
+    # Only the supplementary A reply from A is delayed; its AAAA NODATA is
+    # immediate so the query reaches the supplement phase deterministically.
+    set_delay(A_HTTP, {"reroute.lab.example.com.|A": 1.2})
+
+    import threading
+    result: dict = {}
+
+    def issue() -> None:
+        result["reply"] = dns_query("reroute.lab.example.com.", qtype="AAAA",
+                                    timeout=6)
+
+    worker = threading.Thread(target=issue)
+    worker.start()
+    inflight = wait_inflight("reroute.lab.example.com.", phase="supplement-a")
+    check("query reached the supplementary A phase via A",
+          inflight is not None and inflight["upstream"].endswith(str(A_DNS)),
+          json.dumps(inflight))
+
+    effect = rules_replace(f"127.0.0.1:{A_DNS}", [
+        {"suffix": "lab.example.com", "upstream": f"127.0.0.1:{B_DNS}"},
+    ])
+    check("rule change redispatches the in-flight supplementary query",
+          effect["inflight_redispatched"] == 1, json.dumps(effect))
+
+    worker.join(timeout=6)
+    check("client gets an answer after the reroute", "reply" in result)
+    if "reply" in result:
+        check("answer synthesized from the NEW upstream's A record",
+              aaaa_addresses(result["reply"]) == [synth_addr(DEFAULT_PREFIX, "10.20.0.66")],
+              str(aaaa_addresses(result.get("reply"))))
+    counters_b = qtype_counters(B_HTTP)
+    check("new upstream B re-queried AAAA then A",
+          counters_b.get("reroute.lab.example.com.|AAAA") == 1
+          and counters_b.get("reroute.lab.example.com.|A") == 1,
+          json.dumps(counters_b))
+    counters_a = qtype_counters(A_HTTP)
+    check("old upstream A saw the original AAAA + the cancelled A",
+          counters_a.get("reroute.lab.example.com.|AAAA") == 1
+          and counters_a.get("reroute.lab.example.com.|A") == 1,
+          json.dumps(counters_a))
+    _, cache = http("GET", f"http://127.0.0.1:{HTTP_PORT}/cache")
+    entry = next((e for e in cache if e["qname"] == "reroute.lab.example.com."
+                  and e["qtype"] == "AAAA"), None)
+    check("synthesis cache entry belongs to the new upstream",
+          entry is not None and entry["kind"] == "synth"
+          and entry["upstream"].endswith(str(B_DNS)), json.dumps(entry))
+
+    # A's late supplementary reply is emitted into a closed attempt socket.
+    time.sleep(1.4)
+    check("old upstream emitted its late reply (had to be dropped)",
+          upstream_counters(A_HTTP)["replies_sent"] >= 1,
+          json.dumps(upstream_counters(A_HTTP)))
+    _, inflight = http("GET", f"http://127.0.0.1:{HTTP_PORT}/inflight")
+    check("no in-flight queries remain", len(inflight) == 0, json.dumps(inflight))
+
+
 def main() -> int:
     procs = start_processes()
     try:
@@ -521,6 +862,10 @@ def main() -> int:
         test_servfail_on_upstream_failure()
         test_api_validation()
         test_interleaved_updates_and_queries()
+        test_aaaa_and_synthesis()
+        test_supplement_edge_cases()
+        test_nat64_prefix_update()
+        test_supplement_reroute()
     finally:
         stop_processes(procs)
 

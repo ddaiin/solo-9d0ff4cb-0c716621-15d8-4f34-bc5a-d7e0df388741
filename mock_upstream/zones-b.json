@@ -16,15 +16,21 @@
       "ttl": 60,
       "addresses": ["10.20.0.99"]
     },
+    "dual.lab.example.com": {
+      "kind": "A",
+      "ttl": 30,
+      "addresses": ["10.20.0.21"],
+      "aaaa_addresses": ["2001:db8:20::21"]
+    },
+    "reroute.lab.example.com": {
+      "kind": "A",
+      "ttl": 30,
+      "addresses": ["10.20.0.66"]
+    },
     "moved.example.com": {
       "kind": "A",
       "ttl": 30,
       "addresses": ["10.20.0.55"]
-    },
-    "host1.lab.example.com": {
-      "kind": "A",
-      "ttl": 30,
-      "addresses": ["10.20.0.11"]
     },
     "gone.lab.example.com": {
       "kind": "NXDOMAIN",
